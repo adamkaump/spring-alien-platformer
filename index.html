@@ -53,6 +53,8 @@
       cursor: pointer;
     }
     #timer-controls button:hover { background: #ff5c78; }
+    #homeBtn { background: #2a9d8f; }
+    #homeBtn:hover { background: #3cc1b1; }
   </style>
 </head>
 <body>
@@ -62,6 +64,7 @@
   <div id="timer">Time: 0:00</div>
   <div id="best">Best: --</div>
   <div id="timer-controls">
+    <button id="homeBtn">Home</button>
     <button id="restartBtn">Restart</button>
   </div>
 
@@ -171,6 +174,8 @@
     die()     { tone(400, 0.5, "sawtooth", 0.25, 80); },            // sad slide down
     levelUp() { tone(523, 0.12, "square", 0.2);
                 setTimeout(() => tone(784, 0.16, "square", 0.2), 110); }, // next-level chime
+    beamDown() { tone(900, 0.9, "sine", 0.12, 250); },             // tractor beam lowering
+    beamUp()   { tone(250, 0.9, "sine", 0.12, 900); },             // tractor beam lifting
     win()     { [523, 659, 784, 1047].forEach((f, i) =>
                   setTimeout(() => tone(f, 0.2, "square", 0.2), i * 120)); }, // victory tune
   };
@@ -505,12 +510,22 @@
         x: 660, y: 300, width: 100, height: 110,
         variant: "purple",  // this slime is purple
         // No shootInterval — this boss doesn't throw slime balls. Instead it
-        // SHOOTS whole slimes that fly straight at the player, about once a
-        // second, up to 6 at once.
-        spawnInterval: 60,
+        // SHOOTS whole slimes that fly straight at the player, up to 6 at
+        // once. How often and how fast depends on the mode — see
+        // BOSS_SLIME_SHOTS just below the levels.
+        spawnsSlimes: true,
       },
     },
   ];
+
+  // How the Level 10 boss shoots its flying slimes in each mode.
+  //   every = frames between shots (60 frames = 1 second; bigger = slower)
+  //   speed = how fast each slime flies (bigger = faster)
+  const BOSS_SLIME_SHOTS = {
+    normal:    { every: 90, speed: 3.2 }, // slow and fair
+    hard:      { every: 70, speed: 4.0 }, // faster
+    superhard: { every: 54, speed: 5.0 }, // a tiny bit faster than it used to be
+  };
 
   // Which level we're on, and whether the whole game has been won.
   let currentLevel = 0;
@@ -582,6 +597,8 @@
   let brickBits = [];   // falling pieces from a crumbling brick wall
   let items = [];       // pickups sitting in the level (like bombs)
   let thrownBombs = []; // bombs currently flying through the air
+  let explosions = [];  // bomb blasts currently going off (flash + sparks)
+  let shake = 0;        // how hard the screen is shaking right now (0 = still)
   let prevThrow = false; // was the throw key down last frame? (one throw per press)
   let tick = 0;       // counts frames, used to animate the lava
   // Camera: most levels are exactly one screen wide (800), but a big level
@@ -606,6 +623,8 @@
     // Fresh copies of the pickups, and clear any bombs / carried items.
     items = (level.items || []).map((it) => ({ ...it }));
     thrownBombs = [];
+    explosions = [];
+    shake = 0;
     // How wide the level is (defaults to one screen). The camera can scroll
     // across anything wider than the screen.
     worldWidth = level.worldWidth || 800;
@@ -620,12 +639,175 @@
 
   loadLevel(currentLevel); // start on the first level
 
+  // ============================================================
+  //  EXPLOSIONS — a bright flash, flying sparks, and a screen shake
+  // ============================================================
+  const SPARK_COLORS = ["#fff4a3", "#ffd700", "#ff9f1c", "#e94560", "#6b6b6b"];
+  // Set off a blast centered at (x, y). size 2 = extra big (for the boss).
+  function explodeAt(x, y, size) {
+    SFX.explode();
+    const sparks = [];
+    for (let i = 0; i < 16 * size; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = (1.5 + Math.random() * 4.5) * size;
+      sparks.push({
+        x: x, y: y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 1.5, // a little upward kick
+        life: 18 + Math.random() * 18,
+        px: 3 + Math.floor(Math.random() * 3) * size, // chunky pixel size
+        color: SPARK_COLORS[Math.floor(Math.random() * SPARK_COLORS.length)],
+      });
+    }
+    explosions.push({ x: x, y: y, size: size, t: 0, sparks: sparks });
+    shake = Math.max(shake, 8 * size);
+  }
+  // Move every spark along and fade old blasts away.
+  function updateExplosions() {
+    for (let i = explosions.length - 1; i >= 0; i--) {
+      const ex = explosions[i];
+      ex.t++;
+      for (const sp of ex.sparks) {
+        sp.x += sp.vx;
+        sp.y += sp.vy;
+        sp.vy += 0.25;  // sparks arc down
+        sp.vx *= 0.95;  // and slow down
+        sp.life--;
+      }
+      if (ex.t > 40) explosions.splice(i, 1);
+    }
+    if (shake > 0) shake *= 0.85;
+    if (shake < 0.5) shake = 0;
+  }
+  function drawExplosions() {
+    for (const ex of explosions) {
+      // The flash: a fireball that grows and fades out fast.
+      const flashFrames = 14;
+      if (ex.t < flashFrames) {
+        const k = ex.t / flashFrames;
+        const r = (10 + ex.t * 3.5) * ex.size;
+        ctx.fillStyle = "rgba(255, 159, 28, " + (0.85 * (1 - k)) + ")";
+        ctx.beginPath(); ctx.arc(ex.x, ex.y, r, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "rgba(255, 244, 163, " + (1 - k) + ")";
+        ctx.beginPath(); ctx.arc(ex.x, ex.y, r * 0.55, 0, Math.PI * 2); ctx.fill();
+      }
+      // The sparks: little square pixels flying out.
+      for (const sp of ex.sparks) {
+        if (sp.life <= 0) continue;
+        ctx.globalAlpha = Math.min(1, sp.life / 10);
+        ctx.fillStyle = sp.color;
+        ctx.fillRect(sp.x - sp.px / 2, sp.y - sp.px / 2, sp.px, sp.px);
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ============================================================
+  //  THE UFO — beams the alien DOWN at the start of each level and
+  //  back UP at the end. The clock is paused while it's working.
+  // ============================================================
+  const UFO_W = 80, UFO_H = 40;
+  const UFO_FLY_FRAMES = 45;  // flying in to hover over the alien
+  const UFO_BEAM_FRAMES = 60; // beaming the alien down (or up)
+  const UFO_LEAVE_FRAMES = 40; // zooming away
+  // null when there's no UFO. Otherwise it holds where the UFO is, which
+  // part of its trip it's on, and whether the player is frozen meanwhile.
+  let ufo = null;
+
+  // Start a level with a beam-down (instead of just appearing).
+  function beginLevel(index) {
+    loadLevel(index);
+    startUfo("drop");
+  }
+
+  // Where the player's top would be after dropping straight down from the
+  // start spot onto whatever is below — so the beam ends right on the ground.
+  function landingY() {
+    let top = null;
+    for (const p of goal ? platforms.concat([goal]) : platforms) {
+      const under = player.x < p.x + p.width && player.x + player.width > p.x;
+      if (under && p.y >= player.y && (top === null || p.y < top)) top = p.y;
+    }
+    return top === null ? player.y : top - player.height;
+  }
+
+  // kind "drop" = beam the alien down; "pickup" = beam him up (level done).
+  function startUfo(kind) {
+    if (kind === "pickup") pauseTimer(); // reaching the flag stops the clock
+    if (kind === "drop") player.y = landingY();
+    player.vx = 0;
+    player.vy = 0;
+    const hoverX = player.x + player.width / 2 - UFO_W / 2;
+    const hoverY = Math.max(8, player.y - 140);
+    const side = kind === "drop" ? -1 : 1; // swoop in from the left, or the right
+    ufo = {
+      kind: kind,
+      phase: "in",
+      t: 0,
+      fromX: hoverX + side * 320, fromY: -UFO_H - 30,
+      hoverX: hoverX, hoverY: hoverY,
+      exitX: hoverX - side * 320,
+      x: hoverX + side * 320, y: -UFO_H - 30,
+      groundY: player.y,          // the alien's spot on the ground
+      blocking: true,             // player can't move while this is true
+      alienAboard: kind === "drop", // is the alien inside the UFO right now?
+    };
+  }
+
+  // Smooth start-and-stop motion (0..1 in, 0..1 out).
+  function ease(k) {
+    return k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+  }
+  function lerp(a, b, k) { return a + (b - a) * k; }
+
+  // Move the UFO (and the alien, while he's in the beam) one frame along.
+  function updateUfo() {
+    const u = ufo;
+    u.t++;
+    const beamTopY = u.hoverY + 8; // tucked up inside the saucer
+    if (u.phase === "in") {
+      const k = ease(Math.min(1, u.t / UFO_FLY_FRAMES));
+      u.x = lerp(u.fromX, u.hoverX, k);
+      u.y = lerp(u.fromY, u.hoverY, k);
+      if (u.t >= UFO_FLY_FRAMES) {
+        u.phase = "beam";
+        u.t = 0;
+        if (u.kind === "drop") { u.alienAboard = false; SFX.beamDown(); }
+        else SFX.beamUp();
+      }
+    } else if (u.phase === "beam") {
+      const k = ease(Math.min(1, u.t / UFO_BEAM_FRAMES));
+      player.onGround = false; // floating in the beam (spring stretched out)
+      player.y = u.kind === "drop" ? lerp(beamTopY, u.groundY, k)
+                                   : lerp(u.groundY, beamTopY, k);
+      if (u.t >= UFO_BEAM_FRAMES) {
+        u.phase = "leave";
+        u.t = 0;
+        if (u.kind === "drop") {
+          player.y = u.groundY;
+          u.blocking = false;               // your turn — go!
+          if (elapsedMs > 0) startTimer();  // resume the clock (Level 1 waits for your first move)
+        } else {
+          u.alienAboard = true;
+        }
+      }
+    } else if (u.phase === "leave") {
+      const k = ease(Math.min(1, u.t / UFO_LEAVE_FRAMES));
+      u.x = lerp(u.hoverX, u.exitX, k);
+      u.y = lerp(u.hoverY, -UFO_H - 40, k);
+      if (u.t >= UFO_LEAVE_FRAMES) {
+        ufo = null;
+        if (u.kind === "pickup") completeLevel(); // on to the next level (or the win screen)
+      }
+    }
+  }
+
   // Start the whole game over from Level 1 (used by the Restart button).
   function restartGame() {
     currentLevel = 0;
     gameWon = false;
     restartTimer(); // reset the timer to 0:00, paused until Start is pressed
-    loadLevel(0);
+    beginLevel(0);
   }
 
   // Finish the current level: move to the next one, or win if it's the last.
@@ -634,7 +816,7 @@
     if (currentLevel < levels.length - 1) {
       SFX.levelUp();
       currentLevel++;
-      loadLevel(currentLevel);
+      beginLevel(currentLevel);
     } else {
       SFX.win();
       gameWon = true; // that was the last level — you win!
@@ -642,12 +824,12 @@
       if (cheatTime) {
         // Warped here with a cheat — you still get on the board, but with the
         // goofy 99:99 time, so it sorts to the very bottom.
-        addScore(mode, playerName || "-----", Number.MAX_SAFE_INTEGER, true);
+        addScore(mode, leaderboardName(), Number.MAX_SAFE_INTEGER, true);
       } else {
         if (timerRunning) elapsedMs = performance.now() - startTime; // final time
         const best = currentBest();
         if (best === null || elapsedMs < best) setCurrentBest(elapsedMs);
-        addScore(mode, playerName || "-----", elapsedMs, false);
+        addScore(mode, leaderboardName(), elapsedMs, false);
       }
     }
   }
@@ -690,13 +872,25 @@
     keys[e.code] = false;
   });
 
-  // --- Secret level warp: tap "a", then a number (1-9, or 0), to jump levels ---
+  // Admin-only tools (level warp, Reset Scores) only work for the player
+  // named ADMIN. Note: anyone could type that name, so this just keeps the
+  // tools out of the way — it isn't real security.
+  function isAdmin() {
+    return playerName === "ADMIN";
+  }
+  // The name a finish time is saved under. ADMIN's scores show as "noir5".
+  function leaderboardName() {
+    if (isAdmin()) return "noir5";
+    return playerName || "-----";
+  }
+
+  // --- Secret level warp (ADMIN only): tap "a", then a number (1-9, or 0) ---
   // We remember when "a" was just pressed. If the next key is a number,
   // we treat it as a warp code instead of normal typing.
   // "1"-"9" go to levels 1-9, and "0" goes to level 10.
   let warpArmed = false;
   document.addEventListener("keydown", (e) => {
-    if (onHomeScreen || enteringName) { warpArmed = false; return; } // menus only
+    if (onHomeScreen || enteringName || !isAdmin()) { warpArmed = false; return; } // menus only, admin only
     if (e.code === "KeyA") {
       warpArmed = true; // "a" starts the combo (it still moves left too)
     } else if (warpArmed && e.key >= "0" && e.key <= "9") {
@@ -707,7 +901,7 @@
         gameWon = false;       // in case we'd already won
         cheatTime = true;      // warping is cheating — show the goofy 99:99 time
         timerRunning = false;  // and stop the real clock
-        loadLevel(currentLevel);
+        beginLevel(currentLevel);
       }
       warpArmed = false;
     } else {
@@ -766,13 +960,10 @@
       else if (overButton(ev, CHANGE_NAME_BTN)) {
         nameInput = ""; enteringName = true; onHomeScreen = false; // retype name
       }
-      else if (overButton(ev, RESET_SCORE_BTN)) resetHighScores();
+      else if (isAdmin() && overButton(ev, RESET_SCORE_BTN)) resetHighScores();
     } else if (gameWon) {
       if (overButton(ev, RESTART_BTN)) restartGame();
-      else if (overButton(ev, MENU_BTN)) {
-        gameWon = false;
-        onHomeScreen = true; // back to the title screen (and its leaderboard)
-      }
+      else if (overButton(ev, MENU_BTN)) goHome(); // back to the title screen
     }
   });
   // Show a pointer cursor when hovering whichever button is on screen.
@@ -783,7 +974,7 @@
         overButton(ev, HARDCORE_BTN) ||
         overButton(ev, SUPER_BTN) ||
         overButton(ev, CHANGE_NAME_BTN) ||
-        overButton(ev, RESET_SCORE_BTN));
+        (isAdmin() && overButton(ev, RESET_SCORE_BTN)));
     const overWin = gameWon &&
       (overButton(ev, RESTART_BTN) || overButton(ev, MENU_BTN));
     canvas.style.cursor = overHome || overWin ? "pointer" : "default";
@@ -819,6 +1010,10 @@
   function update() {
     // Freeze the action while on the title screen or after winning.
     if (onHomeScreen || gameWon) return;
+    updateExplosions(); // blasts keep going even while the UFO works
+    // A UFO beaming the alien down/up? Let it work; everything else waits.
+    if (ufo) updateUfo();
+    if (gameWon || (ufo && ufo.blocking)) return;
     // --- Left / right movement ---
     if (keys["ArrowLeft"] || keys["KeyA"]) {
       player.vx = -MOVE_SPEED;
@@ -913,10 +1108,10 @@
 
       // Did it hit the slime boss? That destroys it and wins the level.
       if (boss && rectsOverlap(b, boss)) {
+        explodeAt(b.x + b.width / 2, b.y + b.height / 2, 2); // a BIG boom
         boss = null;
         thrownBombs.splice(i, 1);
-        SFX.explode();
-        completeLevel();
+        startUfo("pickup"); // beam the alien up, then on to the next level
         return;
       }
 
@@ -927,11 +1122,23 @@
           crumbleWall(platforms[j]); // spawn tumbling brick pieces
           platforms.splice(j, 1);    // the wall stops blocking right away
           hitWall = true;
-          SFX.explode();
         }
       }
 
-      if (hitWall) {
+      // Did it smack into the ground, a platform, the flag block or lava?
+      // It blows up there — and you get the bomb back, so a miss never
+      // leaves you stuck without one.
+      let hitGround = false;
+      if (!hitWall) {
+        const surfaces = platforms.concat(goal ? [goal] : [], lava ? [lava] : []);
+        for (const p of surfaces) {
+          if (rectsOverlap(b, p)) { hitGround = true; break; }
+        }
+      }
+
+      if (hitWall || hitGround) {
+        explodeAt(b.x + b.width / 2, b.y + b.height / 2, 1);
+        if (hitGround) player.bombs++;
         thrownBombs.splice(i, 1);
       } else if (b.x < -20 || b.x > canvas.width + 20 || b.y > canvas.height + 20) {
         // Left the screen without hitting anything — give the bomb back
@@ -1017,6 +1224,7 @@
             e.dir = e.vx < 0 ? -1 : 1;    // keep heading the way it was going
             e.minX = p.x;                 // pace across this platform
             e.maxX = p.x + p.width;
+            e.ride = p;                   // remember it, so we follow it if it moves
             break;
           }
         }
@@ -1027,6 +1235,15 @@
           enemies.splice(i, 1);
         }
         continue;
+      }
+      // Standing on a platform that moves (like a lift)? Stick to its top
+      // and keep pacing across wherever it is now, so it doesn't float.
+      if (e.ride) {
+        const shift = e.ride.x - e.minX;  // how far the platform slid sideways
+        e.x += shift;
+        e.minX = e.ride.x;
+        e.maxX = e.ride.x + e.ride.width;
+        e.y = e.ride.y - e.height;
       }
       e.x += e.speed * e.dir; // walk in the current direction
       if (e.x <= e.minX) { e.x = e.minX; e.dir = 1; }  // hit left edge: turn right
@@ -1069,9 +1286,10 @@
       // Some bosses SHOOT slimes that fly straight at the player and are
       // deadly to touch. We cap how many are alive at once so the screen
       // doesn't fill up with them.
-      if (boss.spawnInterval) {
+      if (boss.spawnsSlimes) {
+        const shots = BOSS_SLIME_SHOTS[mode];
         boss.spawnTimer = (boss.spawnTimer || 0) + 1;
-        if (boss.spawnTimer >= boss.spawnInterval && enemies.length < 6) {
+        if (boss.spawnTimer >= shots.every && enemies.length < 6) {
           boss.spawnTimer = 0;
           SFX.spit();
           // Aim the slime at the player: get the direction from the boss's
@@ -1080,7 +1298,7 @@
           const dx = (player.x + player.width / 2) - (sx + 17);
           const dy = (player.y + player.height / 2) - (sy + 17);
           const dist = Math.hypot(dx, dy) || 1;
-          const spd = 4.5;
+          const spd = shots.speed;
           enemies.push({
             x: sx, y: sy, width: 34, height: 34,
             fly: true,                    // this slime flies instead of walking
@@ -1114,7 +1332,7 @@
     }
 
     // --- Reached the goal? (i.e. we landed on the gold platform) ---
-    if (reachedGoal) completeLevel();
+    if (reachedGoal) startUfo("pickup"); // clock stops; the UFO beams you up
   }
 
   // ============================================================
@@ -1145,7 +1363,10 @@
     // Shift everything in the WORLD by the camera so wide levels scroll
     // smoothly. The HUD is drawn later, after we undo this shift.
     ctx.save();
-    ctx.translate(-cameraX, 0);
+    // A blast shakes the screen a little (random jiggle that dies down).
+    const camShakeX = shake ? (Math.random() - 0.5) * shake : 0;
+    const camShakeY = shake ? (Math.random() - 0.5) * shake : 0;
+    ctx.translate(-cameraX + camShakeX, camShakeY);
 
     // Draw the lava first (behind everything), if this level has any.
     if (lava) drawLava(lava);
@@ -1192,9 +1413,13 @@
       if (it.type === "bomb") drawBomb(it.x + it.width / 2, it.y + it.height / 2, 9);
     }
     for (const b of thrownBombs) drawBomb(b.x + b.width / 2, b.y + b.height / 2, 8);
+    drawExplosions();
 
-    // Draw the player from its pixel-art grid.
-    drawPlayer();
+    // Draw the UFO's beam behind the alien, then the alien (unless he's
+    // inside the UFO), then the UFO itself on top.
+    if (ufo && ufo.phase === "beam") drawUfoBeam(ufo);
+    if (!gameWon && !(ufo && ufo.alienAboard)) drawPlayer();
+    if (ufo) drawUfo(ufo);
 
     // Done drawing the world — undo the camera shift so the HUD below is
     // positioned on the fixed screen, not in the scrolling world.
@@ -1383,6 +1608,60 @@
     drawPixelSprite(sprite, SPRITE_COLORS, player.x, player.y, player.width, drawHeight);
   }
 
+  // The UFO, drawn from a pixel grid like everything else.
+  //   C = glass dome   S = silver saucer   D = dark underside
+  //   G = the alien's head (only shows while he's riding inside)
+  const UFO_SPRITE = [
+    "......CCCC......",
+    ".....CCGGCC.....",
+    "....CCCGGCCC....",
+    "..SSSSSSSSSSSS..",
+    "SSSSSSSSSSSSSSSS",
+    "SSSSSSSSSSSSSSSS",
+    "..DDDDDDDDDDDD..",
+    "....DDDDDDDD....",
+  ];
+  function drawUfo(u) {
+    const colors = {
+      C: "#9fe8ff",
+      G: u.alienAboard ? "#5ad63a" : "#9fe8ff", // empty dome when he's out
+      S: "#a9b4c2",
+      D: "#5c6773",
+    };
+    drawPixelSprite(UFO_SPRITE, colors, u.x, u.y, UFO_W, UFO_H);
+    // Blinking lights around the rim.
+    const px = UFO_W / 16;
+    for (let i = 0; i < 5; i++) {
+      const on = (Math.floor(tick / 8) + i) % 2 === 0;
+      ctx.fillStyle = on ? "#ffd700" : "#ff5ce1";
+      ctx.fillRect(u.x + (1.5 + i * 3) * px, u.y + 5 * px, px, px);
+    }
+  }
+  // A glowing see-through cone from the UFO down to the alien's feet.
+  function drawUfoBeam(u) {
+    const cx = u.x + UFO_W / 2;
+    const topY = u.y + UFO_H - 4;
+    const bottomY = u.groundY + player.height;
+    const topHalf = 14, bottomHalf = player.width / 2 + 22;
+    ctx.fillStyle = "rgba(255, 245, 140, " + (0.3 + 0.1 * Math.sin(tick * 0.4)) + ")";
+    ctx.beginPath();
+    ctx.moveTo(cx - topHalf, topY);
+    ctx.lineTo(cx + topHalf, topY);
+    ctx.lineTo(cx + bottomHalf, bottomY);
+    ctx.lineTo(cx - bottomHalf, bottomY);
+    ctx.closePath();
+    ctx.fill();
+    // A few bright rings sliding along the beam (down for drop, up for pickup).
+    ctx.fillStyle = "rgba(255, 255, 255, 0.5)";
+    for (let i = 0; i < 3; i++) {
+      let k = ((tick * 0.03) + i / 3) % 1;
+      if (u.kind === "pickup") k = 1 - k;
+      const y = lerp(topY, bottomY, k);
+      const half = lerp(topHalf, bottomHalf, k);
+      ctx.fillRect(cx - half, y, half * 2, 2);
+    }
+  }
+
   // Draws the title / home screen: the game name, the alien, and a Start
   // button. Shown until the player clicks Start.
   function drawHomeScreen() {
@@ -1413,7 +1692,7 @@
     drawButton(HARDCORE_BTN, "Hardcore", "#7a1f2b");
     drawButton(SUPER_BTN, "Super Hardcore", "#4a0e1a");
     drawButton(CHANGE_NAME_BTN, "Change Name", "#2a9d8f");
-    drawButton(RESET_SCORE_BTN, "Reset Scores", "#2a6f97");
+    if (isAdmin()) drawButton(RESET_SCORE_BTN, "Reset Scores", "#2a6f97"); // admin only
 
     // The leaderboard fills the right side.
     drawLeaderboard();
@@ -1551,6 +1830,13 @@
       // Line up startTime so that (now - startTime) equals the time so far.
       startTime = performance.now() - elapsedMs;
       timerRunning = true;
+    }
+  }
+  // Freeze the clock where it is (used while the UFO beams you up/down).
+  function pauseTimer() {
+    if (timerRunning) {
+      elapsedMs = performance.now() - startTime;
+      timerRunning = false;
     }
   }
   // Reset back to 0 and leave it PAUSED, waiting for the Start button.
@@ -1714,6 +2000,19 @@
   // Wire the Restart button — it resets the ENTIRE game (back to Level 1)
   // and the timer. The timer itself starts as soon as the player moves.
   document.getElementById("restartBtn").addEventListener("click", restartGame);
+
+  // Wire the Home button — quit whatever you're doing and go back to the
+  // title screen. (On the very first visit, you still have to pick a name.)
+  function goHome() {
+    if (!playerName) return; // no name yet: stay on the name screen
+    gameWon = false;
+    enteringName = false;
+    nameInput = "";
+    ufo = null;
+    pauseTimer();
+    onHomeScreen = true;
+  }
+  document.getElementById("homeBtn").addEventListener("click", goHome);
 
   // ============================================================
   //  THE GAME LOOP
